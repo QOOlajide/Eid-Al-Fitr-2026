@@ -25,7 +25,7 @@
  *   → Express router → ragService. listen() is never involved there.
  */
 
-require('./instrumentation');
+const { otelReady } = require('./instrumentation');
 
 const path = require('path');
 const express = require('express');
@@ -56,7 +56,8 @@ const app = express();
 // Extract inbound W3C traceparent/tracestate headers so custom spans attach
 // to Vercel's parent trace (required for non-Next.js frameworks).
 // https://vercel.com/docs/tracing/instrumentation#from-incoming-requests
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
+  await otelReady;
   const extracted = propagation.extract(context.active(), req.headers);
   context.with(extracted, () => next());
 });
