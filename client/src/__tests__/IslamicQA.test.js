@@ -6,11 +6,14 @@ import IslamicQA from '../pages/IslamicQA';
 // Mock the RAG context
 const mockSearchIslamicKnowledge = jest.fn();
 const mockGetRelatedQuestions = jest.fn();
+let mockStreamingAnswer = '';
+let mockLoading = false;
 
 jest.mock('../contexts/RAGContext', () => ({
   useRAG: () => ({
-    loading: false,
+    loading: mockLoading,
     searchHistory: [],
+    streamingAnswer: mockStreamingAnswer,
     searchIslamicKnowledge: mockSearchIslamicKnowledge,
     getRelatedQuestions: mockGetRelatedQuestions,
     clearHistory: jest.fn()
@@ -26,6 +29,18 @@ const IslamicQAWithRouter = () => (
 describe('IslamicQA Component', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockStreamingAnswer = '';
+    mockLoading = false;
+  });
+
+  test('shows the partial answer while the stream is open', () => {
+    mockStreamingAnswer = 'Eid al-Fitr marks the end of';
+
+    render(<IslamicQAWithRouter />);
+
+    expect(screen.getByText('Eid al-Fitr marks the end of')).toBeInTheDocument();
+    // The full results panel only appears once the stream completes.
+    expect(screen.queryByText('Search Results')).not.toBeInTheDocument();
   });
 
   test('renders Islamic Q&A page', () => {
@@ -103,6 +118,8 @@ describe('IslamicQA Component', () => {
     };
 
     mockSearchIslamicKnowledge.mockResolvedValue(mockResult);
+    // handleSearch also fetches related questions; CRA resets mocks between tests.
+    mockGetRelatedQuestions.mockResolvedValue({ success: true, data: [] });
 
     render(<IslamicQAWithRouter />);
     
@@ -119,19 +136,22 @@ describe('IslamicQA Component', () => {
     });
   });
 
-  test('shows loading state during search', async () => {
-    mockSearchIslamicKnowledge.mockImplementation(() => 
-      new Promise(resolve => setTimeout(() => resolve({ success: true, data: {} }), 100))
-    );
+  test('shows loading state during search', () => {
+    // The context owns `loading`; the page must turn it into a visible, disabled button.
+    mockLoading = true;
 
     render(<IslamicQAWithRouter />);
-    
-    const searchInput = screen.getByPlaceholderText('Ask a question about Islam...');
-    const searchButton = screen.getByText('Search');
 
-    fireEvent.change(searchInput, { target: { value: 'What is Eid al-Fitr?' } });
-    fireEvent.click(searchButton);
+    const button = screen.getByText('Searching...');
+    expect(button).toBeInTheDocument();
+    expect(button).toBeDisabled();
+    expect(screen.getByPlaceholderText('Ask a question about Islam...')).toBeDisabled();
+  });
 
-    expect(screen.getByText('Searching...')).toBeInTheDocument();
+  test('shows the Search label when not loading', () => {
+    render(<IslamicQAWithRouter />);
+
+    expect(screen.getByText('Search')).toBeInTheDocument();
+    expect(screen.queryByText('Searching...')).not.toBeInTheDocument();
   });
 });

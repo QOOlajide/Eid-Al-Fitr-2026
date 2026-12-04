@@ -1,4 +1,5 @@
 const { remainingBudget, BUDGET } = require('./deadline');
+const { createSseParser } = require('./sseParser');
 
 function requireGeminiKey() {
   if (!process.env.GEMINI_API_KEY) {
@@ -187,7 +188,12 @@ async function geminiStreamText({ model, prompt, deadlineContext, reserveMs, max
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: String(prompt || '') }] }] }),
+      // Same GenerateContentRequest shape as :generateContent, including the thinking level.
+      // https://ai.google.dev/api/generate-content (streamGenerateContent takes a GenerateContentRequest)
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: String(prompt || '') }] }],
+        generationConfig: { thinkingConfig: { thinkingLevel: thinkingLevel() } },
+      }),
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -197,9 +203,7 @@ async function geminiStreamText({ model, prompt, deadlineContext, reserveMs, max
     }
     reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '';
-    const consume = (frame) => {
-      const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+    const consume = (data) => {
       if (!data) return;
       const event = JSON.parse(data);
       if (event.error) throw new Error('Gemini stream returned an error');
@@ -216,18 +220,15 @@ async function geminiStreamText({ model, prompt, deadlineContext, reserveMs, max
         onChunk(part.text);
       }
     };
+    // Each complete SSE event carries one GenerateContentResponse as JSON in its data field.
+    const parser = createSseParser(({ data }) => consume(data));
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let match;
-      while ((match = /\r?\n\r?\n/.exec(buffer))) {
-        consume(buffer.slice(0, match.index));
-        buffer = buffer.slice(match.index + match[0].length);
-      }
+      parser.push(decoder.decode(value, { stream: true }));
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) consume(buffer);
+    parser.push(decoder.decode());
+    parser.end();
     if (!finished || !text) throw new Error('Gemini stream ended without a complete answer');
     return { text, usage };
   } catch (error) {

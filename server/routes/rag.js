@@ -78,7 +78,11 @@ router.post('/search', [
       const send = (event, data) => {
         if (!res.destroyed && !res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
+      // "no-transform" also stops the compression middleware from buffering this response.
+      // https://github.com/expressjs/compression#server-sent-events
       res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' });
+      // Send headers now so the client's fetch() resolves before the first token exists.
+      res.flushHeaders();
       try {
         const result = await ragService.searchIslamicKnowledge(query, userId, createDeadline(), chunk => send('chunk', { text: chunk }), controller.signal);
         send('done', { success: true, data: result });

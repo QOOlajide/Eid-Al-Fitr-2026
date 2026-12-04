@@ -81,6 +81,105 @@ describe('geminiRestClient API key handling', () => {
 });
 
 
+describe('geminiRestClient streaming', () => {
+  let originalFetch;
+  let originalKey;
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    originalKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = TEST_KEY;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+
+  // A fake fetch Response whose body yields the given byte chunks, like a real SSE stream.
+  function fakeSseResponse(frames) {
+    const encoder = new TextEncoder();
+    let i = 0;
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => (i < frames.length
+            ? { done: false, value: encoder.encode(frames[i++]) }
+            : { done: true, value: undefined }),
+          cancel: async () => {},
+          releaseLock: () => {},
+        }),
+      },
+    };
+  }
+
+  test('uses streamGenerateContent and sends the thinking level, like generateContent does', async () => {
+    let captured;
+    global.fetch = async (url, opts) => {
+      captured = { url, body: JSON.parse(opts.body) };
+      return fakeSseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"text":"Hel"}]}}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3}}\n\n',
+      ]);
+    };
+
+    const chunks = [];
+    const result = await geminiGenerateText({
+      model: 'gemini-test',
+      prompt: 'hi',
+      onChunk: (c) => chunks.push(c),
+    });
+
+    expect(captured.url).toMatch(/:streamGenerateContent\?alt=sse$/);
+    expect(captured.url).not.toContain(TEST_KEY);
+    expect(captured.body.generationConfig.thinkingConfig.thinkingLevel).toBe('LOW');
+    expect(chunks).toEqual(['Hel', 'lo']);
+    expect(result.text).toBe('Hello');
+    expect(result.usage.promptTokenCount).toBe(3);
+  });
+
+  test('reassembles CRLF events that arrive split across arbitrary chunks', async () => {
+    const stream =
+      'data: {"candidates":[{"content":{"parts":[{"text":"Hé"}]}}]}\r\n\r\n' +
+      'data: {"candidates":[{"content":{"parts":[{"text":"llo"}]},"finishReason":"STOP"}]}\r\n\r\n';
+    const bytes = new TextEncoder().encode(stream);
+    // 7-byte pieces cut inside JSON, inside "é" and between CR and LF.
+    const pieces = [];
+    for (let i = 0; i < bytes.length; i += 7) pieces.push(bytes.slice(i, i + 7));
+    let i = 0;
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      body: {
+        getReader: () => ({
+          read: async () => (i < pieces.length
+            ? { done: false, value: pieces[i++] }
+            : { done: true, value: undefined }),
+          cancel: async () => {},
+          releaseLock: () => {},
+        }),
+      },
+    });
+
+    const result = await geminiGenerateText({ model: 'gemini-test', prompt: 'hi', onChunk: () => {} });
+
+    expect(result.text).toBe('Héllo');
+  });
+
+  test('rejects a stream cut off before the last event\'s blank line (spec: not dispatched)', async () => {
+    global.fetch = async () => fakeSseResponse([
+      'data: {"candidates":[{"content":{"parts":[{"text":"Hi"}]},"finishReason":"STOP"}]}',
+    ]);
+
+    await expect(
+      geminiGenerateText({ model: 'gemini-test', prompt: 'hi', onChunk: () => {} })
+    ).rejects.toThrow(/ended without a complete answer/);
+  });
+});
+
 describe('local Gemini timeout', () => {
   test('sets isTimeout without inventing an upstream HTTP status', async () => {
     const originalFetch = global.fetch;

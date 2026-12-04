@@ -211,10 +211,27 @@ class RAGService {
             {
               'rag.llm.primary_model': GEMINI_CHAT_MODEL,
               'rag.sources_count': searchResults.length,
+              'rag.llm.streaming': Boolean(onChunk),
             },
             async (llmSpan) => {
-              const res = await this.generateAnswer(query, searchResults, deadlineContext, onChunk, signal);
+              // Time to first chunk = how long the user waits before seeing any text.
+              let firstChunkSeen = false;
+              const tracedOnChunk = onChunk
+                ? (chunk) => {
+                    if (!firstChunkSeen) {
+                      firstChunkSeen = true;
+                      llmSpan.setAttribute('rag.llm.time_to_first_chunk_ms', Date.now() - llmStart);
+                    }
+                    onChunk(chunk);
+                  }
+                : undefined;
+              const res = await this.generateAnswer(query, searchResults, deadlineContext, tracedOnChunk, signal);
               llmSpan.setAttribute('rag.llm.model', res.model || 'unknown');
+              // usageMetadata field names: https://ai.google.dev/api/generate-content
+              const usage = res.usage || {};
+              if (typeof usage.promptTokenCount === 'number') llmSpan.setAttribute('rag.llm.prompt_tokens', usage.promptTokenCount);
+              if (typeof usage.candidatesTokenCount === 'number') llmSpan.setAttribute('rag.llm.output_tokens', usage.candidatesTokenCount);
+              if (typeof usage.thoughtsTokenCount === 'number') llmSpan.setAttribute('rag.llm.thought_tokens', usage.thoughtsTokenCount);
               return res;
             }
           );

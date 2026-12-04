@@ -9,7 +9,7 @@ const IslamicQA = () => {
   const [searchResults, setSearchResults] = useState(null);
   const [error, setError] = useState('');
   const [relatedQuestions, setRelatedQuestions] = useState([]);
-  const { loading, searchHistory, searchIslamicKnowledge, askFromUrls, getRelatedQuestions, clearHistory } = useRAG();
+  const { loading, searchHistory, streamingAnswer, searchIslamicKnowledge, askFromUrls, getRelatedQuestions, clearHistory } = useRAG();
 
   const handleSearch = async (e) => {
     e.preventDefault();
@@ -30,7 +30,8 @@ const IslamicQA = () => {
       console.error('[RAG:search]', result.error);
       setError('Unable to complete your search. Please try again.');
       return;
-    }
+    } //must specify where the error is coming from, though from the 
+    //frontend, that message is good, for they don't need to know the details. YOU do, though.
 
     if (result.success) {
       setSearchResults(result.data);
@@ -133,6 +134,16 @@ const IslamicQA = () => {
               </div>
             )}
           </div>
+
+          {/* Partial answer while the stream is open; replaced by the full result when it completes. */}
+          {!searchResults && streamingAnswer && (
+            <div className="search-results">
+              <div className="answer-section">
+                <h3>Answer</h3>
+                <div className="answer-content">{streamingAnswer}</div>
+              </div>
+            </div>
+          )}
 
           {searchResults && (
             <div className="search-results">
