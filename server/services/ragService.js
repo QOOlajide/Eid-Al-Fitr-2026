@@ -160,9 +160,6 @@ class RAGService {
           const cacheKey = query.toLowerCase().trim();
           const cacheHit = this.searchCache.has(cacheKey) && (Date.now() - this.searchCache.get(cacheKey).timestamp < this.cacheTimeout);
           rootSpan.setAttribute('rag.cache_hit', cacheHit);
-          // #region agent log
-          fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H5',location:'ragService.js:132',message:'pre-retrieve state',data:{classification:guard.classification,cacheHit},timestamp:Date.now()})}).catch(()=>{});
-          // #endregion
           if (this.searchCache.has(cacheKey)) {
             const cached = this.searchCache.get(cacheKey);
             if (Date.now() - cached.timestamp < this.cacheTimeout) {
@@ -181,9 +178,6 @@ class RAGService {
           const vectorScores = searchResults.map((s) => s.relevance || 0);
           const lowRelTriggered = !_fallbackUsed && isLowRelevance(vectorScores);
           rootSpan.setAttribute('rag.low_relevance', lowRelTriggered);
-          // #region agent log
-          fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H3,H4',location:'ragService.js:145',message:'post-retrieval guardrail decision',data:{searchResultsLen:searchResults.length,fallbackUsed:Boolean(_fallbackUsed),scores:vectorScores,maxScore:vectorScores.length?Math.max(...vectorScores):0,lowRelTriggered},timestamp:Date.now()})}).catch(()=>{});
-          // #endregion
           if (lowRelTriggered) {
             const result = {
               query,
@@ -478,9 +472,6 @@ class RAGService {
     const topK = Number(process.env.RAG_TOP_K || 6);
     const embedModel = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-2';
 
-    // #region agent log
-    fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H1',location:'ragService.js:407',message:'retrieve entry config',data:{retriever,hasQdrantUrl:Boolean(process.env.QDRANT_URL),hasQdrantKey:Boolean(process.env.QDRANT_API_KEY),collection:vectorStore.collectionName,embedModel,embedDimEnv:process.env.GEMINI_EMBED_OUTPUT_DIM||null,hasDeadline:Boolean(deadlineContext)},timestamp:Date.now()})}).catch(()=>{});
-    // #endregion
     if (retriever === 'vector' && qdrant) {
       try {
         const embedStart = Date.now();
@@ -528,9 +519,6 @@ class RAGService {
           };
         }).filter(s => s.content);
 
-        // #region agent log
-        fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H2,H3,H4',location:'ragService.js:431',message:'vector search completed',data:{qEmbeddingLen:Array.isArray(qEmbedding)?qEmbedding.length:0,embedLatencyMs,qdrantLatencyMs,rawHitCount:(hits||[]).length,usableCount:sources.length,scores:sources.map(s=>s.relevance),firstPayloadKeys:hits?.[0]?.payload?Object.keys(hits[0].payload):[]},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         logRetrievalEvent({
           queryId: qid,
           query,
@@ -547,9 +535,6 @@ class RAGService {
 
         if (sources.length > 0) return { sources, _queryId: qid, _fallbackUsed: false };
       } catch (e) {
-        // #region agent log
-        fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H2',location:'ragService.js:450',message:'vector retrieve threw error',data:{errorMessage:e?.message||String(e),isTimeout:Boolean(e?.isTimeout)},timestamp:Date.now()})}).catch(()=>{});
-        // #endregion
         if (deadlineContext) throw e;
         console.log('Vector retrieval unavailable, falling back:', e.message);
         logRetrievalEvent({

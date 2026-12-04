@@ -184,6 +184,9 @@ async function geminiStreamText({ model, prompt, deadlineContext, reserveMs, max
   arm(timeoutMs);
   let reader;
   try {
+    // `alt=sse` makes each stream chunk a GenerateContentResponse sent as an SSE event. It is
+    // documented in Google's REST streaming quickstart, not in the API reference:
+    // https://github.com/google-gemini/cookbook/blob/main/quickstarts/rest/Streaming_REST.ipynb
     const url = `https://generativelanguage.googleapis.com/v1beta/${modelToPath(model)}:streamGenerateContent?alt=sse`;
     const res = await fetch(url, {
       method: 'POST',
