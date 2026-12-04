@@ -25,6 +25,8 @@
  *   → Express router → ragService. listen() is never involved there.
  */
 
+require('./instrumentation');
+
 const path = require('path');
 const express = require('express');
 const cors = require('cors');

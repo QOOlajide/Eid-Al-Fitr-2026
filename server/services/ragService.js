@@ -1,4 +1,5 @@
 const { createDeadline, BUDGET } = require('./deadline');
+const { trace, SpanStatusCode } = require('@opentelemetry/api');
 const axios = require('axios');
 const { RAGSearch } = require('../models');
 const { embedText } = require('./embeddingService');
@@ -8,6 +9,25 @@ const cheerio = require('cheerio');
 const crypto = require('crypto');
 const { makeQueryId, logRetrievalEvent, logAnswerEvent } = require('./ragEval');
 const { classifyQuery, isLowRelevance } = require('./queryGuardrail');
+
+const tracer = trace.getTracer('eid-rag-service');
+
+async function withSpan(name, attributes, fn) {
+  return tracer.startActiveSpan(name, { attributes }, async (span) => {
+    try {
+      return await fn(span);
+    } catch (err) {
+      span.recordException(err);
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: err?.message || String(err),
+      });
+      throw err;
+    } finally {
+      span.end();
+    }
+  });
+}
 
 // Current Gemini API defaults (Nov 2026). gemini-2.0-flash is shut down.
 // https://aistudio.google.com/docs/models
@@ -104,131 +124,168 @@ class RAGService {
   async searchIslamicKnowledge(query, userId = null, deadlineContext = createDeadline(), onChunk, signal) {
     const startTime = Date.now();
     const queryId = makeQueryId(query);
-    
-    try {
-      // Pre-retrieval guardrail — block abusive queries, redirect off-topic ones
-      const guard = classifyQuery(query);
-      if (guard.response) {
-        const result = {
-          query,
-          answer: guard.response.answer,
-          sources: [],
-          confidence: guard.response.confidence,
-          responseTime: Date.now() - startTime,
-          classification: guard.classification,
-        };
-        logAnswerEvent({
-          queryId,
-          query,
-          answer: guard.response.answer,
-          totalLatencyMs: result.responseTime,
-          endpoint: 'search',
-          extraMeta: { guardrail: guard.classification },
-        });
-        return result;
-      }
 
-      const cacheKey = query.toLowerCase().trim();
-      if (this.searchCache.has(cacheKey)) {
-        const cached = this.searchCache.get(cacheKey);
-        if (Date.now() - cached.timestamp < this.cacheTimeout) {
-          return cached.result;
+    return withSpan(
+      'rag.search',
+      {
+        'rag.query_id': queryId,
+        'rag.query_length': String(query || '').length,
+        'rag.has_deadline': Boolean(deadlineContext),
+      },
+      async (rootSpan) => {
+        try {
+          // Pre-retrieval guardrail — block abusive queries, redirect off-topic ones
+          const guard = classifyQuery(query);
+          rootSpan.setAttribute('rag.guardrail', guard.classification);
+          if (guard.response) {
+            const result = {
+              query,
+              answer: guard.response.answer,
+              sources: [],
+              confidence: guard.response.confidence,
+              responseTime: Date.now() - startTime,
+              classification: guard.classification,
+            };
+            logAnswerEvent({
+              queryId,
+              query,
+              answer: guard.response.answer,
+              totalLatencyMs: result.responseTime,
+              endpoint: 'search',
+              extraMeta: { guardrail: guard.classification },
+            });
+            return result;
+          }
+
+          const cacheKey = query.toLowerCase().trim();
+          const cacheHit = this.searchCache.has(cacheKey) && (Date.now() - this.searchCache.get(cacheKey).timestamp < this.cacheTimeout);
+          rootSpan.setAttribute('rag.cache_hit', cacheHit);
+          // #region agent log
+          fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H5',location:'ragService.js:132',message:'pre-retrieve state',data:{classification:guard.classification,cacheHit},timestamp:Date.now()})}).catch(()=>{});
+          // #endregion
+          if (this.searchCache.has(cacheKey)) {
+            const cached = this.searchCache.get(cacheKey);
+            if (Date.now() - cached.timestamp < this.cacheTimeout) {
+              return cached.result;
+            }
+          }
+
+          const { sources: searchResults, _queryId, _fallbackUsed } = await this.retrieve(query, queryId, deadlineContext);
+          rootSpan.setAttributes({
+            'rag.sources_count': searchResults.length,
+            'rag.fallback_used': Boolean(_fallbackUsed),
+          });
+          
+          // Post-retrieval check: if vector scores are all very low, the query
+          // likely has no relevant content in our index — skip the LLM call.
+          const vectorScores = searchResults.map((s) => s.relevance || 0);
+          const lowRelTriggered = !_fallbackUsed && isLowRelevance(vectorScores);
+          rootSpan.setAttribute('rag.low_relevance', lowRelTriggered);
+          // #region agent log
+          fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H3,H4',location:'ragService.js:145',message:'post-retrieval guardrail decision',data:{searchResultsLen:searchResults.length,fallbackUsed:Boolean(_fallbackUsed),scores:vectorScores,maxScore:vectorScores.length?Math.max(...vectorScores):0,lowRelTriggered},timestamp:Date.now()})}).catch(()=>{});
+          // #endregion
+          if (lowRelTriggered) {
+            const result = {
+              query,
+              answer: 'I don\'t have enough relevant information from my trusted sources to answer this question. '
+                + 'Try asking about a specific Islamic topic such as prayer, fasting, Eid, Tawheed, or the Sunnah.',
+              sources: [],
+              confidence: 0.05,
+              responseTime: Date.now() - startTime,
+              classification: 'low_relevance',
+            };
+            logAnswerEvent({
+              queryId: _queryId || queryId,
+              query,
+              answer: result.answer,
+              totalLatencyMs: result.responseTime,
+              endpoint: 'search',
+              extraMeta: { guardrail: 'low_relevance', max_score: Math.max(0, ...vectorScores) },
+            });
+            return result;
+          }
+
+          const llmStart = Date.now();
+          const answer = await withSpan(
+            'rag.generate',
+            {
+              'rag.llm.primary_model': GEMINI_CHAT_MODEL,
+              'rag.sources_count': searchResults.length,
+            },
+            async (llmSpan) => {
+              const res = await this.generateAnswer(query, searchResults, deadlineContext, onChunk, signal);
+              llmSpan.setAttribute('rag.llm.model', res.model || 'unknown');
+              return res;
+            }
+          );
+          const llmLatencyMs = Date.now() - llmStart;
+          rootSpan.setAttribute('rag.llm.model', answer.model || 'unknown');
+          
+          const confidence = this.calculateConfidence(searchResults, answer);
+          
+          const result = {
+            query,
+            answer: answer.content,
+            sources: searchResults,
+            confidence,
+            responseTime: Date.now() - startTime
+          };
+
+          const usage = answer.usage || {};
+          logAnswerEvent({
+            queryId: _queryId || queryId,
+            query,
+            answer: answer.content,
+            model: answer.model || 'unknown',
+            contextIds: searchResults.map((s) => s.url || s._pointId || ''),
+            numSources: searchResults.length,
+            confidence,
+            fallbackUsed: _fallbackUsed || false,
+            promptTokens: usage.promptTokenCount || null,
+            completionTokens: usage.candidatesTokenCount || null,
+            totalTokens: usage.totalTokenCount || null,
+            llmLatencyMs,
+            totalLatencyMs: result.responseTime,
+            endpoint: 'search',
+          });
+
+          this.searchCache.set(cacheKey, {
+            result,
+            timestamp: Date.now()
+          });
+
+          if (userId) {
+            await RAGSearch.create({
+              userId,
+              query,
+              answer: answer.content,
+              sources: searchResults,
+              confidence,
+              responseTime: result.responseTime
+            });
+          }
+
+          return result;
+        } catch (error) {
+          const detail = error?.message || 'Failed to search Islamic knowledge';
+          logAnswerEvent({
+            queryId,
+            query,
+            status: 'error',
+            errorMessage: detail,
+            totalLatencyMs: Date.now() - startTime,
+            endpoint: 'search',
+          });
+          console.error('RAG search error:', error);
+          // Keep the operational message (missing key / Gemini status / timeout)
+          // so the route can return it — "Failed to search…" alone hid the cause.
+          const err = new Error(detail);
+          err.status = error?.status;
+          err.isTimeout = error?.isTimeout === true;
+          throw err;
         }
       }
-
-      const { sources: searchResults, _queryId, _fallbackUsed } = await this.retrieve(query, queryId, deadlineContext);
-      
-      // Post-retrieval check: if vector scores are all very low, the query
-      // likely has no relevant content in our index — skip the LLM call.
-      const vectorScores = searchResults.map((s) => s.relevance || 0);
-      if (!_fallbackUsed && isLowRelevance(vectorScores)) {
-        const result = {
-          query,
-          answer: 'I don\'t have enough relevant information from my trusted sources to answer this question. '
-            + 'Try asking about a specific Islamic topic such as prayer, fasting, Eid, Tawheed, or the Sunnah.',
-          sources: [],
-          confidence: 0.05,
-          responseTime: Date.now() - startTime,
-          classification: 'low_relevance',
-        };
-        logAnswerEvent({
-          queryId: _queryId || queryId,
-          query,
-          answer: result.answer,
-          totalLatencyMs: result.responseTime,
-          endpoint: 'search',
-          extraMeta: { guardrail: 'low_relevance', max_score: Math.max(0, ...vectorScores) },
-        });
-        return result;
-      }
-
-      const llmStart = Date.now();
-      const answer = await this.generateAnswer(query, searchResults, deadlineContext, onChunk, signal);
-      const llmLatencyMs = Date.now() - llmStart;
-      
-      const confidence = this.calculateConfidence(searchResults, answer);
-      
-      const result = {
-        query,
-        answer: answer.content,
-        sources: searchResults,
-        confidence,
-        responseTime: Date.now() - startTime
-      };
-
-      const usage = answer.usage || {};
-      logAnswerEvent({
-        queryId: _queryId || queryId,
-        query,
-        answer: answer.content,
-        model: answer.model || 'unknown',
-        contextIds: searchResults.map((s) => s.url || s._pointId || ''),
-        numSources: searchResults.length,
-        confidence,
-        fallbackUsed: _fallbackUsed || false,
-        promptTokens: usage.promptTokenCount || null,
-        completionTokens: usage.candidatesTokenCount || null,
-        totalTokens: usage.totalTokenCount || null,
-        llmLatencyMs,
-        totalLatencyMs: result.responseTime,
-        endpoint: 'search',
-      });
-
-      this.searchCache.set(cacheKey, {
-        result,
-        timestamp: Date.now()
-      });
-
-      if (userId) {
-        await RAGSearch.create({
-          userId,
-          query,
-          answer: answer.content,
-          sources: searchResults,
-          confidence,
-          responseTime: result.responseTime
-        });
-      }
-
-      return result;
-    } catch (error) {
-      const detail = error?.message || 'Failed to search Islamic knowledge';
-      logAnswerEvent({
-        queryId,
-        query,
-        status: 'error',
-        errorMessage: detail,
-        totalLatencyMs: Date.now() - startTime,
-        endpoint: 'search',
-      });
-      console.error('RAG search error:', error);
-      // Keep the operational message (missing key / Gemini status / timeout)
-      // so the route can return it — "Failed to search…" alone hid the cause.
-      const err = new Error(detail);
-      err.status = error?.status;
-      err.isTimeout = error?.isTimeout === true;
-      throw err;
-    }
+    );
   }
 
   async answerFromUrls(query, urls, userId = null) {
@@ -404,14 +461,40 @@ class RAGService {
     const topK = Number(process.env.RAG_TOP_K || 6);
     const embedModel = process.env.GEMINI_EMBED_MODEL || 'gemini-embedding-2';
 
+    // #region agent log
+    fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H1',location:'ragService.js:407',message:'retrieve entry config',data:{retriever,hasQdrantUrl:Boolean(process.env.QDRANT_URL),hasQdrantKey:Boolean(process.env.QDRANT_API_KEY),collection:vectorStore.collectionName,embedModel,embedDimEnv:process.env.GEMINI_EMBED_OUTPUT_DIM||null,hasDeadline:Boolean(deadlineContext)},timestamp:Date.now()})}).catch(()=>{});
+    // #endregion
     if (retriever === 'vector' && qdrant) {
       try {
         const embedStart = Date.now();
-        const qEmbedding = await embedText(query, deadlineContext);
+        const qEmbedding = await withSpan(
+          'rag.embed',
+          { 'rag.embed.model': embedModel },
+          async (embedSpan) => {
+            const vec = await embedText(query, deadlineContext);
+            embedSpan.setAttribute('rag.embed.dim', Array.isArray(vec) ? vec.length : 0);
+            return vec;
+          }
+        );
         const embedLatencyMs = Date.now() - embedStart;
 
         const qdrantStart = Date.now();
-        const hits = await vectorStore.search(qEmbedding, topK, undefined, deadlineContext);
+        const hits = await withSpan(
+          'rag.qdrant.search',
+          {
+            'rag.qdrant.collection': vectorStore.collectionName,
+            'rag.qdrant.top_k': topK,
+          },
+          async (qdrantSpan) => {
+            const res = await vectorStore.search(qEmbedding, topK, undefined, deadlineContext);
+            const scores = (res || []).map((h) => (typeof h.score === 'number' ? h.score : 0));
+            qdrantSpan.setAttributes({
+              'rag.qdrant.hits': (res || []).length,
+              'rag.qdrant.max_score': scores.length ? Math.max(...scores) : 0,
+            });
+            return res;
+          }
+        );
         const qdrantLatencyMs = Date.now() - qdrantStart;
 
         const sources = (hits || []).map((h) => {
@@ -428,6 +511,9 @@ class RAGService {
           };
         }).filter(s => s.content);
 
+        // #region agent log
+        fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H2,H3,H4',location:'ragService.js:431',message:'vector search completed',data:{qEmbeddingLen:Array.isArray(qEmbedding)?qEmbedding.length:0,embedLatencyMs,qdrantLatencyMs,rawHitCount:(hits||[]).length,usableCount:sources.length,scores:sources.map(s=>s.relevance),firstPayloadKeys:hits?.[0]?.payload?Object.keys(hits[0].payload):[]},timestamp:Date.now()})}).catch(()=>{});
+        // #endregion
         logRetrievalEvent({
           queryId: qid,
           query,
@@ -444,6 +530,9 @@ class RAGService {
 
         if (sources.length > 0) return { sources, _queryId: qid, _fallbackUsed: false };
       } catch (e) {
+        // #region agent log
+        fetch('http://127.0.0.1:7514/ingest/67bf2b39-46de-441a-936b-292271642bbc',{method:'POST',headers:{'Content-Type':'application/json','X-Debug-Session-Id':'501fb8'},body:JSON.stringify({sessionId:'501fb8',runId:'run1',hypothesisId:'H2',location:'ragService.js:450',message:'vector retrieve threw error',data:{errorMessage:e?.message||String(e),isTimeout:Boolean(e?.isTimeout)},timestamp:Date.now()})}).catch(()=>{});
+        // #endregion
         if (deadlineContext) throw e;
         console.log('Vector retrieval unavailable, falling back:', e.message);
         logRetrievalEvent({
