@@ -50,7 +50,16 @@ const { sequelize } = require('./config/database');
 const socketHandlers = require('./socket/socketHandlers');
 const { startIngestionScheduler } = require('./services/ingestionScheduler');
 
+const { propagation, context } = require('@opentelemetry/api');
 const app = express();
+
+// Extract inbound W3C traceparent/tracestate headers so custom spans attach
+// to Vercel's parent trace (required for non-Next.js frameworks).
+// https://vercel.com/docs/tracing/instrumentation#from-incoming-requests
+app.use((req, res, next) => {
+  const extracted = propagation.extract(context.active(), req.headers);
+  context.with(extracted, () => next());
+});
 
 // CORS allowlist. With credentials, ACAO must echo the request Origin exactly
 // (not a fixed single URL) when multiple frontends exist (prod + Vercel previews).
