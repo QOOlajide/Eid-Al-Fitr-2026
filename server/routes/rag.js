@@ -1,10 +1,23 @@
 const express = require('express');
+const rateLimit = require('express-rate-limit');
 const { body, validationResult } = require('express-validator');
 const ragService = require('../services/ragService');
 const { authenticateToken, optionalAuth } = require('../middleware/auth');
 
 const { createDeadline } = require('../services/deadline');
 const router = express.Router();
+
+// Dedicated per-IP guard for LLM-backed Search (local in-memory store per instance;
+// protects against one noisy client, not a shared global Gemini quota cap).
+const searchLimiter = rateLimit({
+  windowMs: Number(process.env.RAG_SEARCH_RATE_LIMIT_WINDOW_MS || 60_000),
+  max: Number(process.env.RAG_SEARCH_RATE_LIMIT_MAX || 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error: 'Seems we have a lot of requests. Give it a minute and try again.',
+  },
+});
 
 // Ops probe: which RAG deps are configured (booleans only — no secrets).
 router.get('/ready', (req, res) => {
@@ -22,6 +35,7 @@ router.get('/ready', (req, res) => {
 
 // Ask using user-provided URLs (no manual ingestion required)
 router.post('/ask', [
+  searchLimiter,
   body('query').trim().isLength({ min: 3, max: 500 }).withMessage('Query must be between 3 and 500 characters'),
   body('urls').isArray({ min: 1, max: 10 }).withMessage('urls must be an array of 1 to 10 URLs'),
   body('urls.*').isString().trim().isLength({ min: 8, max: 2048 }).withMessage('Invalid URL'),
@@ -56,6 +70,7 @@ router.post('/ask', [
 
 // Search Islamic knowledge
 router.post('/search', [
+  searchLimiter,
   body('query').trim().isLength({ min: 3, max: 500 }).withMessage('Query must be between 3 and 500 characters'),
   optionalAuth
 ], async (req, res) => {
@@ -112,6 +127,7 @@ router.post('/search', [
 
 // Get related questions
 router.post('/related', [
+  searchLimiter,
   body('topic').trim().isLength({ min: 2, max: 200 }).withMessage('Topic must be between 2 and 200 characters')
 ], async (req, res) => {
   try {

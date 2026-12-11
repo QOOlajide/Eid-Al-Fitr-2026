@@ -126,44 +126,48 @@ async function geminiGenerateText({ model, prompt, deadlineContext, reserveMs = 
     },
   };
 
-  const { response: res, stopTimeout, normalizeError } = await fetchWithTimeout(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': process.env.GEMINI_API_KEY,
-    },
-    body: JSON.stringify(body),
-  }, deadlineContext ? remainingBudget(deadlineContext, 'gemini.generate', reserveMs, maxMs) : undefined);
+  const attempt = async () => {
+    const { response: res, stopTimeout, normalizeError } = await fetchWithTimeout(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': process.env.GEMINI_API_KEY,
+      },
+      body: JSON.stringify(body),
+    }, deadlineContext ? remainingBudget(deadlineContext, 'gemini.generate', reserveMs, maxMs) : undefined);
 
-  try {
-    if (!res.ok) {
-      const txt = await res.text().catch((e) => {
-        if (normalizeError(e)?.isTimeout) throw e;
-        return '';
-      });
-      const err = new Error(`Gemini generateContent failed (${res.status}) for ${modelPath}`);
-      err.status = res.status;
-      err.statusText = res.statusText;
-      err.body = txt;
-      attachRetryHints(err, txt);
-      throw err;
+    try {
+      if (!res.ok) {
+        const txt = await res.text().catch((e) => {
+          if (normalizeError(e)?.isTimeout) throw e;
+          return '';
+        });
+        const err = new Error(`Gemini generateContent failed (${res.status}) for ${modelPath}`);
+        err.status = res.status;
+        err.statusText = res.statusText;
+        err.body = txt;
+        attachRetryHints(err, txt);
+        throw err;
+      }
+
+      const json = await res.json();
+      const text =
+        json?.candidates?.[0]?.content?.parts
+          ?.map((p) => p?.text)
+          .filter(Boolean)
+          .join('') || '';
+
+      const usage = json?.usageMetadata || null;
+
+      return { text, usage };
+    } catch (e) {
+      throw normalizeError(e);
+    } finally {
+      stopTimeout();
     }
+  };
 
-    const json = await res.json();
-    const text =
-      json?.candidates?.[0]?.content?.parts
-        ?.map((p) => p?.text)
-        .filter(Boolean)
-        .join('') || '';
-
-    const usage = json?.usageMetadata || null;
-
-    return { text, usage };
-  } catch (e) {
-    throw normalizeError(e);
-  } finally {
-    stopTimeout();
-  }
+  return deadlineContext ? attempt() : withRetries(attempt);
 }
 
 

@@ -296,3 +296,71 @@ describe('Gemini default timeout boundary', () => {
     expect(signal.aborted).toBe(false);
   });
 });
+
+describe('geminiRestClient 429 retry handling', () => {
+  let originalFetch;
+  let originalKey;
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+    originalKey = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = TEST_KEY;
+    process.env.GEMINI_MAX_RETRIES = '1';
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    process.env.GEMINI_API_KEY = originalKey;
+    delete process.env.GEMINI_MAX_RETRIES;
+  });
+
+  test('retries once on 429 then succeeds on 200', async () => {
+    let requestCount = 0;
+    global.fetch = async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        return { ok: false, status: 429, statusText: 'Too Many Requests', text: async () => '{}' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }),
+      };
+    };
+
+    const result = await geminiGenerateText({ model: 'gemini-test', prompt: 'hi' });
+    expect(result.text).toBe('ok');
+    expect(requestCount).toBe(2);
+  });
+
+  test('waits at least retryDelay when 429 includes RetryInfo', async () => {
+    let requestCount = 0;
+    global.fetch = async () => {
+      requestCount += 1;
+      if (requestCount === 1) {
+        return {
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          text: async () => JSON.stringify({
+            error: {
+              details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '1s' }],
+            },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }),
+      };
+    };
+
+    const start = Date.now();
+    await geminiGenerateText({ model: 'gemini-test', prompt: 'hi' });
+    const elapsed = Date.now() - start;
+
+    expect(elapsed).toBeGreaterThanOrEqual(1000);
+    expect(requestCount).toBe(2);
+  });
+});

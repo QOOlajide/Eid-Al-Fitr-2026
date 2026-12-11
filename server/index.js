@@ -53,6 +53,10 @@ const { startIngestionScheduler } = require('./services/ingestionScheduler');
 const { propagation, context } = require('@opentelemetry/api');
 const app = express();
 
+// Trust one reverse-proxy hop (Vercel edge) so req.ip reflects the visitor, not the proxy.
+// Avoid `true` (permissive / spoofable X-Forwarded-For).
+app.set('trust proxy', 1);
+
 // Extract inbound W3C traceparent/tracestate headers so custom spans attach
 // to Vercel's parent trace (required for non-Next.js frameworks).
 // https://vercel.com/docs/tracing/instrumentation#from-incoming-requests
