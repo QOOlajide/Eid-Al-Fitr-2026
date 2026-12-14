@@ -1,6 +1,7 @@
 import React from 'react';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { BrowserRouter } from 'react-router-dom';
+import posthog from 'posthog-js';
 import IslamicQA from '../pages/IslamicQA';
 
 // Mock the RAG context
@@ -18,6 +19,17 @@ jest.mock('../contexts/RAGContext', () => ({
     getRelatedQuestions: mockGetRelatedQuestions,
     clearHistory: jest.fn()
   })
+}));
+
+// Keep analytics offline: replace posthog-js with spies the tests can inspect.
+jest.mock('posthog-js', () => ({
+  __esModule: true,
+  default: {
+    capture: jest.fn(),
+    logger: {
+      error: jest.fn(),
+    },
+  },
 }));
 
 const IslamicQAWithRouter = () => (
@@ -96,6 +108,11 @@ describe('IslamicQA Component', () => {
     const searchResult = await mockSearchIslamicKnowledge.mock.results[0].value;
     expect(searchResult.success).toBe(true);
     expect(searchResult.error).toBeUndefined();
+
+    await waitFor(() => {
+      expect(posthog.capture).toHaveBeenCalledWith('islamic_qa_searched');
+    });
+    expect(posthog.capture.mock.calls[0][1]).toBeUndefined();
   });
 
   test('displays search results', async () => {

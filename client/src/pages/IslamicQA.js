@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Search, MessageCircle, Clock, ExternalLink, BookOpen } from 'lucide-react';
+import posthog from 'posthog-js';
 import { useRAG } from '../contexts/RAGContext';
 import './IslamicQA.css';
 
@@ -28,12 +29,25 @@ const IslamicQA = () => {
 
     if (!result.success) {
       console.error('[RAG:search]', result.error);
+      posthog.capture('islamic_qa_search_failed', {
+        source: 'search',
+        used_source_urls: urls.length > 0,
+      });
+      // Count the Search attempt even when it fails. Error properties come later.
+      posthog.capture('islamic_qa_searched');
+      posthog.logger.error('islamic qa search failed', {
+        source: 'search',
+        used_source_urls: urls.length > 0,
+      });
       setError('Unable to complete your search. Please try again.');
       return;
     } //must specify where the error is coming from, though from the 
     //frontend, that message is good, for they don't need to know the details. YOU do, though.
 
     if (result.success) {
+      // Count completed Search-button answers. PostHog already attaches
+      // distinct_id and $pathname; extra properties are unnecessary for that count.
+      posthog.capture('islamic_qa_searched');
       setSearchResults(result.data);
       
       // Get related questions
@@ -45,6 +59,7 @@ const IslamicQA = () => {
   };
 
   const handleRelatedQuestion = async (question) => {
+    posthog.capture('islamic_qa_related_question_clicked');
     setQuery(question);
     setError('');
     setSearchResults(null);
@@ -53,6 +68,8 @@ const IslamicQA = () => {
       setSearchResults(result.data);
     } else {
       console.error('[RAG:related-question]', result.error);
+      posthog.capture('islamic_qa_search_failed', { source: 'related_question' });
+      posthog.logger.error('islamic qa search failed', { source: 'related_question' });
       setError('Unable to complete your search. Please try again.');
     }
   };
