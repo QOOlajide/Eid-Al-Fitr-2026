@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { loadStripe } from '@stripe/stripe-js';
 import { Elements, CardElement, useStripe, useElements } from '@stripe/react-stripe-js';
 import { Heart, DollarSign, Users, Info } from 'lucide-react';
+import posthog from 'posthog-js';
 import './ZakatPayment.css';
 
 const stripePromise = loadStripe(process.env.REACT_APP_STRIPE_PUBLISHABLE_KEY);
@@ -11,6 +12,12 @@ const PaymentForm = ({ amount, donorName, familySize, onSuccess }) => {
   const elements = useElements();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
+  // Stable for this checkout attempt so a retry of handleSubmit reuses the same ID.
+  const [checkoutId, setCheckoutId] = useState(() => crypto.randomUUID());
+
+  useEffect(() => {
+    setCheckoutId(crypto.randomUUID());
+  }, [amount, donorName, familySize]);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -34,11 +41,19 @@ const PaymentForm = ({ amount, donorName, familySize, onSuccess }) => {
           amount,
           donorName,
           familySize,
-          paymentType: 'zakat_al_fitr'
+          paymentType: 'zakat_al_fitr',
+          checkoutId
         }),
       });
 
-      const { clientSecret } = await response.json();
+      const data = await response.json();
+
+      if (!response.ok) {
+        setError(data.message || 'Payment failed. Please try again.');
+        return;
+      }
+
+      const { clientSecret } = data;
 
       // Confirm payment
       const { error: stripeError, paymentIntent } = await stripe.confirmCardPayment(clientSecret, {
@@ -48,11 +63,33 @@ const PaymentForm = ({ amount, donorName, familySize, onSuccess }) => {
       });
 
       if (stripeError) {
+        posthog.capture('zakat_payment_failed', {
+          amount,
+          family_size: familySize,
+          error_type: stripeError.type,
+          error_code: stripeError.code,
+        });
+        posthog.logger.warn('zakat payment declined', {
+          error_type: stripeError.type,
+          error_code: stripeError.code,
+        });
         setError(stripeError.message);
       } else if (paymentIntent.status === 'succeeded') {
+        posthog.capture('zakat_payment_completed', {
+          amount,
+          family_size: familySize,
+          payment_type: 'zakat_al_fitr',
+        });
+        posthog.logger.info('zakat payment succeeded', { family_size: familySize });
         onSuccess(paymentIntent);
       }
     } catch (err) {
+      posthog.capture('zakat_payment_failed', {
+        amount,
+        family_size: familySize,
+        error_type: 'request_error',
+      });
+      posthog.logger.error('zakat payment request failed', { error_type: 'request_error' });
       setError('Payment failed. Please try again.');
     } finally {
       setLoading(false);
